@@ -1,0 +1,843 @@
+--======================================================================
+-- Stellune (170004) & Solarius (170005) Tracker — Area 17 (xingkongdao)
+-- Standalone Lua script (self-contained, auto-cleanup on X or re-run)
+-- Features:
+--   • Live Stellune spawn detection (ChildAdded + 0.25s poll) & ESP Highlight
+--   • Auto-TP once per Stellune spawn (toggle ON/OFF, retry on respawn)
+--   • Watched time + estimated 36s / 2% roll counter while waiting
+--   • ~300s AutoDestroyTime countdown + decoded HP when spawned
+--   • Exact server countdown for Solarius boss (NextAppearTime)
+--   • Integrated 4 spawn-spot TP buttons (live distance) + toggleable 3D markers
+--   • Full cleanup when clicking X or re-executing the script
+--======================================================================
+
+-- Tear down any previous run cleanly
+local genv = (type(getgenv) == "function" and getgenv()) or _G
+if type(genv.__stellune_tracker_cleanup) == "function" then
+    pcall(genv.__stellune_tracker_cleanup)
+end
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+
+local lp = Players.LocalPlayer
+local STELLUNE_ID = 170004
+local SOLARIUS_ID = 170005
+local ROLL_INTERVAL = 36
+local AUTO_DESTROY_SEC = 300
+local STELLUNE_SPAWN_POS = Vector3.new(14120.8, 7.0, 2418.5)
+local SOLARIUS_SPAWN_POS = Vector3.new(14299.9, 132.5, 2563.2)
+local FALLBACK_SPOTS = {
+    Vector3.new(13910.9, 2.7, 2306.0),
+    Vector3.new(14090.8, 2.7, 2406.0),
+    Vector3.new(14190.8, 2.7, 2556.0),
+    Vector3.new(14290.8, 2.7, 2406.0),
+}
+local SPOT_COLORS = {
+    Color3.fromRGB(90, 210, 255),
+    Color3.fromRGB(165, 130, 255),
+    Color3.fromRGB(100, 240, 175),
+    Color3.fromRGB(255, 200, 95),
+}
+
+-- Persistent preferences/session state
+genv.__stellune_tracker_state = genv.__stellune_tracker_state or {
+    watchStart = workspace:GetServerTimeNow(),
+    seenSpawnKeys = {},
+    spawnDetectedAt = {},
+    autoTpedKeys = {},
+    autoTp = true,
+    showMarkers = false,
+    windowPos = nil,
+}
+local S = genv.__stellune_tracker_state
+if S.autoTpedKeys == nil then S.autoTpedKeys = {} end
+if S.seenSpawnKeys == nil then S.seenSpawnKeys = {} end
+if S.spawnDetectedAt == nil then S.spawnDetectedAt = {} end
+if S.autoTp == nil then S.autoTp = true end
+if S.showMarkers == nil then S.showMarkers = false end
+
+-- Connection & lifecycle management
+local alive = true
+local conns = {}
+local function trackConn(c)
+    table.insert(conns, c)
+    return c
+end
+
+-- Safely grab game's LogicNumber for HP decoding
+local LN = nil
+pcall(function()
+    local renv = (type(getrenv) == "function" and getrenv()) or _G
+    local PT = renv._G and renv._G.PathTool
+    if PT and PT.LogicNumber then
+        LN = PT.LogicNumber
+    end
+end)
+
+local function formatMMSS(sec)
+    sec = math.max(0, math.floor(sec))
+    local m = math.floor(sec / 60)
+    local s = sec % 60
+    return string.format("%02d:%02d", m, s)
+end
+
+local function formatHP(inst)
+    local hVal = inst:FindFirstChild("Health")
+    if not hVal then return "?" end
+    local raw = tostring(hVal.Value)
+    if LN and LN.CreateFromSyncString and LN.ToString then
+        local ok, str = pcall(function()
+            return LN.ToString(LN.CreateFromSyncString(raw))
+        end)
+        if ok and str then return str end
+    end
+    return raw
+end
+
+local function getMonsterPos(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst.Position end
+    local p = inst:FindFirstChild("HumanoidRootPart")
+        or (inst:IsA("Model") and inst.PrimaryPart)
+        or inst:FindFirstChildWhichIsA("BasePart", true)
+    return p and p.Position or nil
+end
+
+local function findActiveMonster(tmplId)
+    local folder = workspace:FindFirstChild("Monsters")
+    if not folder then return nil end
+    for _, m in ipairs(folder:GetChildren()) do
+        if m:GetAttribute("TmplId") == tmplId then
+            return m
+        end
+    end
+    return nil
+end
+
+local function getServerZoneNode(nodeName)
+    local area = workspace:FindFirstChild("Area")
+    local xk = area and area:FindFirstChild("xingkongdao")
+    local sz = xk and xk:FindFirstChild("ServerZone")
+    local mf = sz and sz:FindFirstChild("Monster")
+    return mf and mf:FindFirstChild(nodeName) or nil
+end
+
+local function getSpawnSpots()
+    local node = getServerZoneNode("Monster_1704")
+    if node then
+        local pts = {}
+        for _, ch in ipairs(node:GetChildren()) do
+            if ch:IsA("Attachment") and ch.Name == "Spawn" then
+                table.insert(pts, ch.WorldPosition)
+            end
+        end
+        if #pts > 0 then
+            table.sort(pts, function(a, b)
+                if math.abs(a.X - b.X) > 1 then return a.X < b.X end
+                return a.Z < b.Z
+            end)
+            return pts
+        end
+    end
+    return FALLBACK_SPOTS
+end
+
+local function safeTeleport(targetPos)
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 4.5, 0))
+    return true
+end
+
+local function notify(titleText, msg)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = titleText,
+            Text = msg,
+            Duration = 6,
+        })
+    end)
+end
+
+-- Clean up leftover GUIs/markers with same name
+local guiParent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+for _, name in ipairs({"StelluneTimerWidget", "StelluneESP"}) do
+    local old = guiParent:FindFirstChild(name)
+    if old then old:Destroy() end
+end
+local oldMarkers = workspace:FindFirstChild("StelluneSpawnMarkers")
+if oldMarkers then oldMarkers:Destroy() end
+
+local spots = getSpawnSpots()
+
+-- 3D Spawn Spot Markers (toggleable)
+local markerFolder = nil
+local markerDistLbls = {}
+
+local function clearMarkers()
+    if markerFolder and markerFolder.Parent then
+        markerFolder:Destroy()
+    end
+    markerFolder = nil
+    table.clear(markerDistLbls)
+end
+
+local function buildMarkers()
+    clearMarkers()
+    markerFolder = Instance.new("Folder")
+    markerFolder.Name = "StelluneSpawnMarkers"
+    markerFolder.Parent = workspace
+
+    for i, pos in ipairs(spots) do
+        local col = SPOT_COLORS[((i - 1) % #SPOT_COLORS) + 1]
+
+        local pillar = Instance.new("Part")
+        pillar.Name = "Spot_" .. i
+        pillar.Anchored = true
+        pillar.CanCollide = false
+        pillar.CanQuery = false
+        pillar.CanTouch = false
+        pillar.CastShadow = false
+        pillar.Material = Enum.Material.Neon
+        pillar.Color = col
+        pillar.Transparency = 0.55
+        pillar.Shape = Enum.PartType.Cylinder
+        pillar.Size = Vector3.new(28, 1.4, 1.4)
+        pillar.CFrame = CFrame.new(pos + Vector3.new(0, 14, 0)) * CFrame.Angles(0, 0, math.rad(90))
+        pillar.Parent = markerFolder
+
+        local ring = Instance.new("Part")
+        ring.Name = "Ring_" .. i
+        ring.Anchored = true
+        ring.CanCollide = false
+        ring.CanQuery = false
+        ring.CanTouch = false
+        ring.CastShadow = false
+        ring.Material = Enum.Material.Neon
+        ring.Color = col
+        ring.Transparency = 0.35
+        ring.Shape = Enum.PartType.Cylinder
+        ring.Size = Vector3.new(0.4, 9, 9)
+        ring.CFrame = CFrame.new(pos + Vector3.new(0, 0.3, 0)) * CFrame.Angles(0, 0, math.rad(90))
+        ring.Parent = markerFolder
+
+        local bb = Instance.new("BillboardGui")
+        bb.Size = UDim2.fromOffset(105, 34)
+        bb.StudsOffset = Vector3.new(0, 18, 0)
+        bb.AlwaysOnTop = true
+        bb.Adornee = pillar
+        bb.Parent = markerFolder
+
+        local txt = Instance.new("TextLabel")
+        txt.Size = UDim2.fromScale(1, 1)
+        txt.BackgroundTransparency = 0.35
+        txt.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
+        txt.BorderSizePixel = 0
+        txt.Font = Enum.Font.GothamBold
+        txt.TextSize = 12
+        txt.TextColor3 = col
+        txt.Text = string.format("Spot %d\n-- m", i)
+        txt.Parent = bb
+        Instance.new("UICorner", txt).CornerRadius = UDim.new(0, 6)
+
+        markerDistLbls[i] = txt
+    end
+end
+
+-- Highlight ESP for spawned Stellune
+local activeHighlight = nil
+local function clearHighlight()
+    if activeHighlight then
+        pcall(function() activeHighlight:Destroy() end)
+        activeHighlight = nil
+    end
+end
+
+local function ensureHighlight(monsterPart)
+    local cm = workspace:FindFirstChild("ClientMonsters")
+    local target = (cm and cm:FindFirstChild(monsterPart.Name)) or monsterPart
+    if activeHighlight and activeHighlight.Adornee == target then return end
+    clearHighlight()
+    local hl = Instance.new("Highlight")
+    hl.Name = "StelluneESP"
+    hl.FillColor = Color3.fromRGB(90, 220, 255)
+    hl.OutlineColor = Color3.fromRGB(255, 230, 120)
+    hl.FillTransparency = 0.65
+    hl.OutlineTransparency = 0
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Adornee = target
+    hl.Parent = guiParent
+    activeHighlight = hl
+end
+
+--======================================================================
+-- Compact Floating GUI
+--======================================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "StelluneTimerWidget"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = guiParent
+
+local CARD_W = 248
+local CARD_H = 295
+local HEADER_H = 30
+
+local card = Instance.new("Frame")
+card.Name = "Card"
+card.Size = UDim2.fromOffset(CARD_W, CARD_H)
+card.Position = S.windowPos or UDim2.new(1, -CARD_W - 18, 0, 120)
+card.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
+card.BackgroundTransparency = 0.08
+card.BorderSizePixel = 0
+card.ClipsDescendants = true
+card.Parent = gui
+Instance.new("UICorner", card).CornerRadius = UDim.new(0, 10)
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(72, 82, 118)
+stroke.Thickness = 1.2
+stroke.Transparency = 0.25
+stroke.Parent = card
+
+-- Header (draggable)
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, HEADER_H)
+header.BackgroundColor3 = Color3.fromRGB(24, 28, 42)
+header.BackgroundTransparency = 0.1
+header.BorderSizePixel = 0
+header.Parent = card
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 10)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -64, 1, 0)
+title.Position = UDim2.fromOffset(10, 0)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBold
+title.TextSize = 12
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Color3.fromRGB(220, 228, 255)
+title.Text = "★ Stellune Tracker"
+title.Parent = header
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(22, 22)
+minBtn.Position = UDim2.new(1, -50, 0, 4)
+minBtn.BackgroundColor3 = Color3.fromRGB(40, 46, 66)
+minBtn.BorderSizePixel = 0
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 14
+minBtn.TextColor3 = Color3.fromRGB(210, 218, 240)
+minBtn.Text = "–"
+minBtn.AutoButtonColor = true
+minBtn.Parent = header
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(22, 22)
+closeBtn.Position = UDim2.new(1, -26, 0, 4)
+closeBtn.BackgroundColor3 = Color3.fromRGB(70, 34, 42)
+closeBtn.BorderSizePixel = 0
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 12
+closeBtn.TextColor3 = Color3.fromRGB(255, 190, 200)
+closeBtn.Text = "×"
+closeBtn.AutoButtonColor = true
+closeBtn.Parent = header
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, -16, 1, -HEADER_H - 8)
+body.Position = UDim2.fromOffset(8, HEADER_H + 4)
+body.BackgroundTransparency = 1
+body.Parent = card
+
+-- Stellune status row
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(0.62, 0, 0, 18)
+statusLabel.Position = UDim2.fromOffset(2, 2)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Font = Enum.Font.GothamBold
+statusLabel.TextSize = 12
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextColor3 = Color3.fromRGB(255, 200, 90)
+statusLabel.Text = "Stellune: WAITING"
+statusLabel.Parent = body
+
+local distLabel = Instance.new("TextLabel")
+distLabel.Size = UDim2.new(0.38, 0, 0, 18)
+distLabel.Position = UDim2.new(0.62, 0, 0, 2)
+distLabel.BackgroundTransparency = 1
+distLabel.Font = Enum.Font.GothamMedium
+distLabel.TextSize = 11
+distLabel.TextXAlignment = Enum.TextXAlignment.Right
+distLabel.TextColor3 = Color3.fromRGB(165, 178, 212)
+distLabel.Text = "-- m"
+distLabel.Parent = body
+
+-- Main timer readout
+local timerLabel = Instance.new("TextLabel")
+timerLabel.Size = UDim2.new(1, -4, 0, 28)
+timerLabel.Position = UDim2.fromOffset(2, 20)
+timerLabel.BackgroundTransparency = 1
+timerLabel.Font = Enum.Font.GothamBold
+timerLabel.TextSize = 22
+timerLabel.TextXAlignment = Enum.TextXAlignment.Left
+timerLabel.TextColor3 = Color3.fromRGB(240, 245, 255)
+timerLabel.Text = "00:00"
+timerLabel.Parent = body
+
+local subLabel = Instance.new("TextLabel")
+subLabel.Size = UDim2.new(1, -4, 0, 15)
+subLabel.Position = UDim2.fromOffset(2, 48)
+subLabel.BackgroundTransparency = 1
+subLabel.Font = Enum.Font.Gotham
+subLabel.TextSize = 10
+subLabel.TextXAlignment = Enum.TextXAlignment.Left
+subLabel.TextColor3 = Color3.fromRGB(145, 158, 195)
+subLabel.Text = "Roll 2% / 36s · no server timer"
+subLabel.Parent = body
+
+-- Progress bar
+local barBg = Instance.new("Frame")
+barBg.Size = UDim2.new(1, -4, 0, 5)
+barBg.Position = UDim2.fromOffset(2, 68)
+barBg.BackgroundColor3 = Color3.fromRGB(34, 40, 60)
+barBg.BorderSizePixel = 0
+barBg.Parent = body
+Instance.new("UICorner", barBg).CornerRadius = UDim.new(1, 0)
+
+local barFill = Instance.new("Frame")
+barFill.Size = UDim2.fromScale(0, 1)
+barFill.BackgroundColor3 = Color3.fromRGB(110, 165, 255)
+barFill.BorderSizePixel = 0
+barFill.Parent = barBg
+Instance.new("UICorner", barFill).CornerRadius = UDim.new(1, 0)
+
+-- Divider 1
+local div1 = Instance.new("Frame")
+div1.Size = UDim2.new(1, -4, 0, 1)
+div1.Position = UDim2.fromOffset(2, 79)
+div1.BackgroundColor3 = Color3.fromRGB(48, 56, 82)
+div1.BorderSizePixel = 0
+div1.Parent = body
+
+-- Solarius row
+local bossLabel = Instance.new("TextLabel")
+bossLabel.Size = UDim2.new(1, -4, 0, 18)
+bossLabel.Position = UDim2.fromOffset(2, 84)
+bossLabel.BackgroundTransparency = 1
+bossLabel.Font = Enum.Font.GothamMedium
+bossLabel.TextSize = 11
+bossLabel.TextXAlignment = Enum.TextXAlignment.Left
+bossLabel.TextColor3 = Color3.fromRGB(255, 175, 120)
+bossLabel.Text = "Solarius: --:--"
+bossLabel.Parent = body
+
+-- Primary TP buttons
+local tpStelluneBtn = Instance.new("TextButton")
+tpStelluneBtn.Size = UDim2.new(0.62, -4, 0, 28)
+tpStelluneBtn.Position = UDim2.fromOffset(2, 106)
+tpStelluneBtn.BackgroundColor3 = Color3.fromRGB(58, 108, 220)
+tpStelluneBtn.BorderSizePixel = 0
+tpStelluneBtn.Font = Enum.Font.GothamBold
+tpStelluneBtn.TextSize = 12
+tpStelluneBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+tpStelluneBtn.Text = "TP Spawn"
+tpStelluneBtn.AutoButtonColor = true
+tpStelluneBtn.Parent = body
+Instance.new("UICorner", tpStelluneBtn).CornerRadius = UDim.new(0, 7)
+
+local tpBossBtn = Instance.new("TextButton")
+tpBossBtn.Size = UDim2.new(0.38, -2, 0, 28)
+tpBossBtn.Position = UDim2.new(0.62, 2, 0, 106)
+tpBossBtn.BackgroundColor3 = Color3.fromRGB(56, 62, 86)
+tpBossBtn.BorderSizePixel = 0
+tpBossBtn.Font = Enum.Font.GothamBold
+tpBossBtn.TextSize = 11
+tpBossBtn.TextColor3 = Color3.fromRGB(235, 238, 255)
+tpBossBtn.Text = "TP Boss"
+tpBossBtn.AutoButtonColor = true
+tpBossBtn.Parent = body
+Instance.new("UICorner", tpBossBtn).CornerRadius = UDim.new(0, 7)
+
+-- Auto TP toggle button
+local autoTpBtn = Instance.new("TextButton")
+autoTpBtn.Size = UDim2.new(1, -4, 0, 26)
+autoTpBtn.Position = UDim2.fromOffset(2, 139)
+autoTpBtn.BorderSizePixel = 0
+autoTpBtn.Font = Enum.Font.GothamBold
+autoTpBtn.TextSize = 11
+autoTpBtn.AutoButtonColor = true
+autoTpBtn.Parent = body
+Instance.new("UICorner", autoTpBtn).CornerRadius = UDim.new(0, 7)
+
+local function refreshAutoTpBtn()
+    if S.autoTp then
+        autoTpBtn.Text = "Auto TP Stellune: ON"
+        autoTpBtn.BackgroundColor3 = Color3.fromRGB(32, 138, 92)
+        autoTpBtn.TextColor3 = Color3.fromRGB(240, 255, 246)
+    else
+        autoTpBtn.Text = "Auto TP Stellune: OFF"
+        autoTpBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 74)
+        autoTpBtn.TextColor3 = Color3.fromRGB(190, 200, 225)
+    end
+end
+refreshAutoTpBtn()
+
+-- Divider 2
+local div2 = Instance.new("Frame")
+div2.Size = UDim2.new(1, -4, 0, 1)
+div2.Position = UDim2.fromOffset(2, 171)
+div2.BackgroundColor3 = Color3.fromRGB(48, 56, 82)
+div2.BorderSizePixel = 0
+div2.Parent = body
+
+-- Spawn spots header + 3D markers toggle
+local spotsLbl = Instance.new("TextLabel")
+spotsLbl.Size = UDim2.new(0.56, 0, 0, 20)
+spotsLbl.Position = UDim2.fromOffset(2, 177)
+spotsLbl.BackgroundTransparency = 1
+spotsLbl.Font = Enum.Font.GothamBold
+spotsLbl.TextSize = 11
+spotsLbl.TextXAlignment = Enum.TextXAlignment.Left
+spotsLbl.TextColor3 = Color3.fromRGB(195, 206, 236)
+spotsLbl.Text = "Spawn Spots (4)"
+spotsLbl.Parent = body
+
+local markersBtn = Instance.new("TextButton")
+markersBtn.Size = UDim2.new(0.44, -2, 0, 20)
+markersBtn.Position = UDim2.new(0.56, 0, 0, 177)
+markersBtn.BorderSizePixel = 0
+markersBtn.Font = Enum.Font.GothamBold
+markersBtn.TextSize = 10
+markersBtn.AutoButtonColor = true
+markersBtn.Parent = body
+Instance.new("UICorner", markersBtn).CornerRadius = UDim.new(0, 6)
+
+local function refreshMarkersBtn()
+    if S.showMarkers then
+        markersBtn.Text = "Markers: ON"
+        markersBtn.BackgroundColor3 = Color3.fromRGB(44, 118, 175)
+        markersBtn.TextColor3 = Color3.fromRGB(235, 248, 255)
+    else
+        markersBtn.Text = "Markers: OFF"
+        markersBtn.BackgroundColor3 = Color3.fromRGB(42, 48, 68)
+        markersBtn.TextColor3 = Color3.fromRGB(185, 195, 222)
+    end
+end
+refreshMarkersBtn()
+if S.showMarkers then
+    buildMarkers()
+end
+
+-- 4 Spawn Spot TP buttons (2x2 grid)
+local spotBtns = {}
+for i, pos in ipairs(spots) do
+    local col = SPOT_COLORS[((i - 1) % #SPOT_COLORS) + 1]
+    local colIdx = (i - 1) % 2
+    local rowIdx = math.floor((i - 1) / 2)
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "SpotBtn_" .. i
+    btn.Size = UDim2.new(0.5, -4, 0, 24)
+    btn.Position = UDim2.new(colIdx * 0.5, 2, 0, 201 + rowIdx * 28)
+    btn.BackgroundColor3 = Color3.fromRGB(28, 34, 52)
+    btn.BorderSizePixel = 0
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.TextColor3 = col
+    btn.Text = string.format("Spot %d · --m", i)
+    btn.AutoButtonColor = true
+    btn.Parent = body
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local bs = Instance.new("UIStroke")
+    bs.Color = col
+    bs.Thickness = 1
+    bs.Transparency = 0.65
+    bs.Parent = btn
+
+    trackConn(btn.MouseButton1Click:Connect(function()
+        if alive then
+            safeTeleport(pos)
+        end
+    end))
+    spotBtns[i] = btn
+end
+
+--======================================================================
+-- Cleanup
+--======================================================================
+local function fullCleanup()
+    if not alive then return end
+    alive = false
+    for _, c in ipairs(conns) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(conns)
+    clearHighlight()
+    clearMarkers()
+    if gui and gui.Parent then
+        gui:Destroy()
+    end
+    if genv.__stellune_tracker_cleanup == fullCleanup then
+        genv.__stellune_tracker_cleanup = nil
+    end
+end
+genv.__stellune_tracker_cleanup = fullCleanup
+
+--======================================================================
+-- Interactions & Events
+--======================================================================
+local dragging, dragStart, startPos = false, nil, nil
+trackConn(header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = card.Position
+    end
+end))
+trackConn(UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        local newPos = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        card.Position = newPos
+        S.windowPos = newPos
+    end
+end))
+trackConn(UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end))
+
+local collapsed = false
+trackConn(minBtn.MouseButton1Click:Connect(function()
+    collapsed = not collapsed
+    body.Visible = not collapsed
+    minBtn.Text = collapsed and "+" or "–"
+    TweenService:Create(card, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(CARD_W, collapsed and HEADER_H or CARD_H),
+    }):Play()
+end))
+
+trackConn(closeBtn.MouseButton1Click:Connect(fullCleanup))
+
+trackConn(tpStelluneBtn.MouseButton1Click:Connect(function()
+    local m = findActiveMonster(STELLUNE_ID)
+    if m then
+        local pos = getMonsterPos(m)
+        if pos then
+            safeTeleport(pos)
+            return
+        end
+    end
+    local node = getServerZoneNode("Monster_1704")
+    safeTeleport(node and node.Position or STELLUNE_SPAWN_POS)
+end))
+
+trackConn(tpBossBtn.MouseButton1Click:Connect(function()
+    local m = findActiveMonster(SOLARIUS_ID)
+    if m then
+        local pos = getMonsterPos(m)
+        if pos then
+            safeTeleport(pos)
+            return
+        end
+    end
+    local node = getServerZoneNode("Monster_1705")
+    safeTeleport(node and node.Position or SOLARIUS_SPAWN_POS)
+end))
+
+trackConn(markersBtn.MouseButton1Click:Connect(function()
+    S.showMarkers = not S.showMarkers
+    refreshMarkersBtn()
+    if S.showMarkers then
+        buildMarkers()
+    else
+        clearMarkers()
+    end
+end))
+
+local function handleStelluneAppear(m)
+    if not m or m:GetAttribute("TmplId") ~= STELLUNE_ID then return end
+    local now = workspace:GetServerTimeNow()
+    local key = m.Name
+    if not S.spawnDetectedAt[key] then
+        S.spawnDetectedAt[key] = now
+    end
+    local mpos = getMonsterPos(m)
+    if not S.seenSpawnKeys[key] then
+        S.seenSpawnKeys[key] = true
+        local char = lp.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local distStr = (hrp and mpos) and string.format("%.0f studs", (mpos - hrp.Position).Magnitude) or "nearby"
+        if S.autoTp and not S.autoTpedKeys[key] and mpos and safeTeleport(mpos) then
+            S.autoTpedKeys[key] = true
+            notify("Stellune Spawned!", "Auto-TP done! (" .. distStr .. ", HP " .. formatHP(m) .. ")")
+        else
+            notify("Stellune Spawned!", "Appeared (" .. distStr .. ") — AutoDestroy ~5m")
+        end
+    elseif S.autoTp and not S.autoTpedKeys[key] and mpos and safeTeleport(mpos) then
+        S.autoTpedKeys[key] = true
+        notify("Stellune Spawned!", "Auto-TP done to " .. key .. " (HP " .. formatHP(m) .. ")")
+    end
+end
+
+trackConn(autoTpBtn.MouseButton1Click:Connect(function()
+    S.autoTp = not S.autoTp
+    refreshAutoTpBtn()
+    if S.autoTp then
+        local m = findActiveMonster(STELLUNE_ID)
+        if m and not S.autoTpedKeys[m.Name] then
+            local pos = getMonsterPos(m)
+            if pos and safeTeleport(pos) then
+                S.autoTpedKeys[m.Name] = true
+                notify("Stellune Spawned!", "Auto-TP done to " .. m.Name .. " (HP " .. formatHP(m) .. ")")
+            end
+        end
+    end
+end))
+
+local monstersFolder = workspace:FindFirstChild("Monsters")
+if monstersFolder then
+    trackConn(monstersFolder.ChildAdded:Connect(function(child)
+        task.defer(function()
+            if not alive then return end
+            if child:GetAttribute("TmplId") == STELLUNE_ID then
+                handleStelluneAppear(child)
+            else
+                task.wait(0.15)
+                if alive and child.Parent and child:GetAttribute("TmplId") == STELLUNE_ID then
+                    handleStelluneAppear(child)
+                end
+            end
+        end)
+    end))
+    trackConn(monstersFolder.ChildRemoved:Connect(function(child)
+        local key = child.Name
+        S.autoTpedKeys[key] = nil
+        S.seenSpawnKeys[key] = nil
+        S.spawnDetectedAt[key] = nil
+    end))
+end
+
+--======================================================================
+-- Main Update Loop (~4 Hz)
+--======================================================================
+task.spawn(function()
+    while alive do
+        local now = workspace:GetServerTimeNow()
+        local char = lp.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local ppos = hrp and hrp.Position or nil
+
+        -- Stellune status
+        local stellune = findActiveMonster(STELLUNE_ID)
+        if stellune then
+            handleStelluneAppear(stellune)
+            local key = stellune.Name
+            local elapsedSpawn = now - (S.spawnDetectedAt[key] or now)
+            local remDestroy = math.max(0, AUTO_DESTROY_SEC - elapsedSpawn)
+            local mpos = getMonsterPos(stellune)
+            local dist = (ppos and mpos) and (mpos - ppos).Magnitude or nil
+            local hpStr = formatHP(stellune)
+
+            statusLabel.Text = "Stellune: SPAWNED!"
+            statusLabel.TextColor3 = Color3.fromRGB(95, 240, 255)
+            distLabel.Text = dist and string.format("%.0f m", dist) or "--"
+            timerLabel.Text = formatMMSS(remDestroy)
+            timerLabel.TextColor3 = Color3.fromRGB(115, 245, 255)
+            subLabel.Text = string.format("~despawn · HP %s", hpStr)
+
+            local frac = math.clamp(remDestroy / AUTO_DESTROY_SEC, 0, 1)
+            barFill.Size = UDim2.fromScale(frac, 1)
+            barFill.BackgroundColor3 = Color3.fromRGB(85, 225, 255)
+
+            local pulse = 0.5 + 0.5 * math.sin(now * 6)
+            stroke.Color = Color3.fromRGB(90, 225, 255):Lerp(Color3.fromRGB(255, 225, 110), pulse)
+            stroke.Thickness = 1.8
+
+            tpStelluneBtn.Text = "TP Stellune"
+            tpStelluneBtn.BackgroundColor3 = Color3.fromRGB(22, 168, 195)
+
+            ensureHighlight(stellune)
+        else
+            clearHighlight()
+            local node = getServerZoneNode("Monster_1704")
+            local targetPos = node and node.Position or STELLUNE_SPAWN_POS
+            local dist = ppos and (targetPos - ppos).Magnitude or nil
+
+            local watched = math.max(0, now - S.watchStart)
+            local rolls = math.floor(watched / ROLL_INTERVAL)
+            local cycleElapsed = watched % ROLL_INTERVAL
+            local cycleRem = ROLL_INTERVAL - cycleElapsed
+
+            statusLabel.Text = "Stellune: WAITING"
+            statusLabel.TextColor3 = Color3.fromRGB(255, 200, 90)
+            distLabel.Text = dist and string.format("pad %.0f m", dist) or "--"
+            timerLabel.Text = formatMMSS(watched)
+            timerLabel.TextColor3 = Color3.fromRGB(240, 245, 255)
+            subLabel.Text = string.format("watched · est roll #%d (next %ds) · 2%%", rolls + 1, math.ceil(cycleRem))
+
+            barFill.Size = UDim2.fromScale(math.clamp(cycleElapsed / ROLL_INTERVAL, 0, 1), 1)
+            barFill.BackgroundColor3 = Color3.fromRGB(110, 165, 255)
+
+            stroke.Color = Color3.fromRGB(72, 82, 118)
+            stroke.Thickness = 1.2
+
+            tpStelluneBtn.Text = "TP Spawn"
+            tpStelluneBtn.BackgroundColor3 = Color3.fromRGB(58, 108, 220)
+        end
+
+        -- Solarius boss exact server countdown
+        local boss = findActiveMonster(SOLARIUS_ID)
+        local bossNode = getServerZoneNode("Monster_1705")
+        if boss then
+            local bpos = getMonsterPos(boss)
+            local bd = (ppos and bpos) and string.format("%.0f m", (bpos - ppos).Magnitude) or ""
+            bossLabel.Text = string.format("Solarius: ACTIVE (%s)", bd)
+            bossLabel.TextColor3 = Color3.fromRGB(120, 255, 160)
+            tpBossBtn.BackgroundColor3 = Color3.fromRGB(36, 145, 92)
+        elseif bossNode then
+            local nextT = bossNode:GetAttribute("NextAppearTime")
+            if type(nextT) == "number" then
+                local rem = math.max(0, nextT - now)
+                bossLabel.Text = "Solarius: " .. formatMMSS(rem) .. " (server)"
+                bossLabel.TextColor3 = Color3.fromRGB(255, 185, 120)
+            else
+                bossLabel.Text = "Solarius: waiting"
+                bossLabel.TextColor3 = Color3.fromRGB(180, 165, 150)
+            end
+            tpBossBtn.BackgroundColor3 = Color3.fromRGB(56, 62, 86)
+        else
+            bossLabel.Text = "Solarius: other area"
+            bossLabel.TextColor3 = Color3.fromRGB(130, 138, 165)
+            tpBossBtn.BackgroundColor3 = Color3.fromRGB(56, 62, 86)
+        end
+
+        -- Update 4 spawn spot distances (buttons + 3D markers if visible)
+        if ppos then
+            for i, pos in ipairs(spots) do
+                local d = math.floor((pos - ppos).Magnitude)
+                if spotBtns[i] then
+                    spotBtns[i].Text = string.format("Spot %d · %dm", i, d)
+                end
+                if markerDistLbls[i] then
+                    markerDistLbls[i].Text = string.format("Spot %d\n%d m", i, d)
+                end
+            end
+        end
+
+        task.wait(0.25)
+    end
+end)
+
+print("StelluneTracker standalone loaded")
